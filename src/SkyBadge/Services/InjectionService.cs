@@ -262,31 +262,10 @@ public sealed class InjectionService
         }
 
         _logger.Log($"游戏进程 PID {status.Pid}");
-        var injected = await TryAutoInjectAsync(force: true);
-        _logger.Log("加载 sky_hook.dll：" + (injected switch
-        {
-            true => "成功",
-            false => "失败",
-            _ => "游戏未就绪",
-        }));
-
-        var ping = await _hook.CommandAsync("ping", TimeSpan.FromSeconds(2), quiet: false);
-        _logger.Log($"ping：{ping ?? "无响应（DLL 没加载？）"}");
-        if (ping is not null && ping.Contains("fn=0x0", StringComparison.Ordinal))
-        {
-            _logger.Log("→ fn=0x0，锚点已失效，正在导出内存段…", LogKind.Warning);
-            var response = await _hook.CommandAsync("dump", TimeSpan.FromSeconds(180), true);
-            if (response == "dump OK")
-            {
-                _logger.Log("✓ 内存段已导出到 %APPDATA%\\sky-badge\\dump", LogKind.Success);
-                _logger.Log("  把这个目录发给维护者，就能重新定位锚点");
-            }
-            else
-            {
-                _logger.Log($"dump：{response ?? "无响应"}", LogKind.Error);
-                _logger.Log("  如果 DLL 是旧版本（之前就加载过），请完全退出游戏重开再试");
-            }
-        }
+        _logger.Log(status.ModuleLoaded ? "模块已加载" : "模块未加载");
+        _logger.Log(status.Connected ? "本机连接正常" : "未检测到本机连接");
+        if (status.AnchorBroken)
+            _logger.Log("模块与当前游戏版本可能不兼容。诊断已结束，未导出内存。", LogKind.Warning);
     }
 
     public IReadOnlyList<string> ReadHookLog(int limit = 200)

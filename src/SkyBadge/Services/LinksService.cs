@@ -1,5 +1,4 @@
 using System.IO;
-using System.Text;
 using System.Text.RegularExpressions;
 using SkyBadge.Models;
 
@@ -15,6 +14,7 @@ public sealed class LinkBook
     public IReadOnlyList<BadgeEntry> Entries => _entries;
     public int Count => _entries.Count;
     public string? Path { get; set; }
+    public bool NeedsMigration { get; set; }
 
     public void Add(BadgeEntry entry)
     {
@@ -50,7 +50,6 @@ public sealed class LinkBook
 
 public sealed class LinksService
 {
-    private const string DefaultFile = "badges.txt";
     public const string SkyHost = "sky.thatg.co";
     private const string Header =
         "# 光遇徽章助手 —— 徽章列表\n# 在程序界面里添加/删除即可，一般不需要手改这个文件\n\n";
@@ -63,77 +62,60 @@ public sealed class LinksService
     private static readonly Regex UidRegex = new("[?&]u=([0-9a-fA-F]+)", RegexOptions.Compiled);
     private static readonly Regex TagRegex = new("[?&]c=([0-9a-fA-F]+)", RegexOptions.Compiled);
 
-    private readonly object _lock = new();
-    private readonly Dictionary<string, ((long mtime, long size) stamp, LinkBook book)> _cache = new();
+    // 保留加载时读到的原始内容。时间戳和长度相同也可能是不同版本。
+    private readonly Dictionary<string, string?> _snapshots = new(StringComparer.OrdinalIgnoreCase);
 
     public (LinkBook book, string path) Load(string? explicitPath = null)
     {
-        foreach (var candidate in CandidatePaths(explicitPath))
+        var path = Path.GetFullPath(explicitPath ?? AppPaths.BadgesPath);
+        var wasPresent = _snapshots.TryGetValue(path, out var previous) && previous is not null;
+        var stored = StoreFile.Read(path);
+        if (stored is null && wasPresent)
+            throw new IOException("徽章文件已从外部移走，请恢复文件后重试。");
+
+        var book = new LinkBook { Path = path };
+        if (stored is not null)
         {
-            if (!File.Exists(candidate)) continue;
-            var stamp = AppPaths.Signature(candidate);
-            if (stamp is null) continue;
-            lock (_lock)
+            var body = BadgeCipher.Open(stored).ReplaceLineEndings("\n");
+            book.NeedsMigration = !BadgeCipher.IsProtected(stored);
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in ParseText(body, strict: true))
             {
-                if (_cache.TryGetValue(candidate, out var hit) && hit.stamp == stamp.Value)
-                    return (hit.book, candidate);
+                if (!ids.Add(entry.Id)) throw new InvalidDataException("徽章标识重复，请先检查原文件。");
+                book.Add(entry);
             }
-            try
-            {
-                var stored = File.ReadAllText(candidate, Encoding.UTF8);
-                string text;
-                try
-                {
-                    text = BadgeCipher.Open(stored);
-                }
-                catch (Exception)
-                {
-                    continue;
-                }
-                var book = new LinkBook { Path = candidate };
-                foreach (var entry in ParseText(text)) book.Add(entry);
-                if (!BadgeCipher.IsProtected(stored) && LooksLikeBadgeList(stored))
-                    Save(book.Entries, candidate);
-                else
-                    lock (_lock) _cache[candidate] = (stamp.Value, book);
-                return (book, candidate);
-            }
-            catch (IOException)
-            {
-            }
+            if (book.Count != ids.Count)
+                throw new InvalidDataException("文件含有重复链接，已暂停写入。");
+            if (book.Count == 0 && !body.Trim().Equals(Header.Trim(), StringComparison.Ordinal))
+                throw new InvalidDataException("徽章文件为空或格式异常，已暂停写入。");
         }
-        var emptyPath = explicitPath ?? CandidatePaths(null)[0];
-        return (new LinkBook { Path = null }, emptyPath);
+        _snapshots[path] = stored;
+        return (book, path);
     }
 
     public string Save(IEnumerable<BadgeEntry> items, string? path = null)
     {
-        var target = path ?? CandidatePaths(null)[0];
-        var body = string.Concat(items.Select(FormatEntry));
-        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(target)!);
-        var tmp = target + ".tmp";
-        File.WriteAllText(tmp, BadgeCipher.Protect(Header + body), new UTF8Encoding(false));
-        File.Move(tmp, target, true);
-        lock (_lock) _cache.Remove(target);
+        var target = Path.GetFullPath(path ?? AppPaths.BadgesPath);
+        var content = BadgeCipher.Protect(Header + string.Concat(items.Select(FormatEntry)));
+        _snapshots.TryGetValue(target, out var original);
+        StoreFile.Write(target, content, () =>
+        {
+            if (!string.Equals(StoreFile.Read(target), original, StringComparison.Ordinal))
+                throw new IOException("徽章文件已变更，已取消覆盖。请重新载入后再保存。");
+        });
+        _snapshots[target] = content;
         return target;
     }
 
-    public void Invalidate()
-    {
-        lock (_lock) _cache.Clear();
-    }
+    public void Invalidate() => _snapshots.Clear();
 
-    public static IReadOnlyList<string> CandidatePaths(string? explicitPath)
-    {
-        if (!string.IsNullOrWhiteSpace(explicitPath)) return [explicitPath!];
-        var list = new List<string> { AppPaths.BadgesPath, System.IO.Path.Combine(Environment.CurrentDirectory, DefaultFile) };
-        return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-    }
+    private static DateTime? ReadTime(string text)
+        => long.TryParse(text.Trim(), out var ticks) && ticks >= 0 && ticks <= DateTime.MaxValue.Ticks
+            ? new DateTime(ticks, DateTimeKind.Utc) : null;
 
-    private static bool LooksLikeBadgeList(string text)
-        => text.Contains("http", StringComparison.OrdinalIgnoreCase) || text.Contains("# id:", StringComparison.OrdinalIgnoreCase);
+    public static IReadOnlyList<BadgeEntry> ParseText(string text) => ParseText(text, strict: false);
 
-    public static IReadOnlyList<BadgeEntry> ParseText(string text)
+    private static IReadOnlyList<BadgeEntry> ParseText(string text, bool strict)
     {
         var entries = new List<BadgeEntry>();
         string? pending = null;
@@ -150,6 +132,8 @@ public sealed class LinksService
             if (line.Length == 0) continue;
             if (line.StartsWith("# id:", StringComparison.OrdinalIgnoreCase))
             {
+                if (strict && (pendingId is not null || pending is not null))
+                    throw new InvalidDataException("徽章记录不完整，已取消载入。");
                 var rawId = line["# id:".Length..].Trim();
                 pendingId = Guid.TryParse(rawId, out var parsed) ? parsed.ToString("D") : null;
                 continue;
@@ -167,16 +151,12 @@ public sealed class LinksService
             }
             if (line.StartsWith("# added:", StringComparison.OrdinalIgnoreCase))
             {
-                pendingAdded = long.TryParse(line["# added:".Length..].Trim(), out var ticks)
-                    ? new DateTime(ticks, DateTimeKind.Utc)
-                    : null;
+                pendingAdded = ReadTime(line["# added:".Length..]);
                 continue;
             }
             if (line.StartsWith("# modified:", StringComparison.OrdinalIgnoreCase))
             {
-                pendingModified = long.TryParse(line["# modified:".Length..].Trim(), out var ticks)
-                    ? new DateTime(ticks, DateTimeKind.Utc)
-                    : null;
+                pendingModified = ReadTime(line["# modified:".Length..]);
                 continue;
             }
             if (line.StartsWith('#') || line.StartsWith("//"))
@@ -191,7 +171,7 @@ public sealed class LinksService
             if (IsUrl(line))
             {
                 var name = pending ?? $"徽章 {entries.Count + 1}";
-                entries.Add(CreateEntry(name, NormaliseUrl(line), pendingId, hasTime, pendingCooldown, pendingDuration, pendingHotkey, pendingAdded, pendingModified));
+                entries.Add(CreateEntry(name, strict && pendingId is not null ? line : NormaliseUrl(line), pendingId, hasTime, pendingCooldown, pendingDuration, pendingHotkey, pendingAdded, pendingModified));
                 pending = null;
                 pendingId = null;
                 pendingHotkey = null;
@@ -201,6 +181,8 @@ public sealed class LinksService
                 continue;
             }
             var (pairName, pairUrl) = SplitPair(line);
+            if (strict && pairUrl is not null && pending is not null)
+                throw new InvalidDataException("上一条徽章缺少链接，请检查文件。");
             if (!string.IsNullOrEmpty(pairUrl))
             {
                 entries.Add(CreateEntry(string.IsNullOrWhiteSpace(pairName)
@@ -214,9 +196,14 @@ public sealed class LinksService
             }
             else
             {
-                pending = line.Trim(NameTrim.ToCharArray());
+                if (strict && pending is not null)
+                    throw new InvalidDataException("徽章名称后缺少链接，请检查文件。");
+                pending = pendingId is null ? line.Trim(NameTrim.ToCharArray()) : line;
             }
         }
+        if (strict && (pending is not null || pendingId is not null || hasTime
+            || pendingHotkey is not null || pendingAdded is not null || pendingModified is not null))
+            throw new InvalidDataException("文件末尾有不完整的徽章记录，已取消载入。");
         return entries;
     }
 
@@ -277,7 +264,8 @@ public sealed class LinksService
         if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
             || trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             return false;
-        if (!trimmed.Contains(SkyHost, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!Uri.TryCreate("https://" + trimmed, UriKind.Absolute, out var candidate)
+            || !candidate.Host.Equals(SkyHost, StringComparison.OrdinalIgnoreCase)) return false;
         url = "https://" + trimmed;
         return true;
     }
@@ -287,10 +275,13 @@ public sealed class LinksService
         if (string.IsNullOrWhiteSpace(url)) return (false, "链接为空");
         if (!IsUrl(url)) return (false, "不是 http/https 链接");
         if (url.Any(char.IsWhiteSpace)) return (false, "链接中包含空格或换行");
-        if (!url.Contains(SkyHost, StringComparison.Ordinal))
-            return (true, $"主机不是 {SkyHost}，确认这是光遇徽章链接");
-        if (!url.Contains("?s=", StringComparison.Ordinal))
-            return (false, "缺少 s= 参数，可能不是完整的徽章链接");
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            || uri.UserInfo.Length != 0 || !uri.Host.Equals(SkyHost, StringComparison.OrdinalIgnoreCase))
+            return (false, $"请使用 {SkyHost} 的徽章链接");
+        var payloads = uri.Query.TrimStart('?').Split('&')
+            .Where(part => part.StartsWith("s=", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (payloads.Length != 1 || string.IsNullOrWhiteSpace(Uri.UnescapeDataString(payloads[0][2..])))
+            return (false, "链接需要一个非空的 s 参数");
         return (true, string.Empty);
     }
 

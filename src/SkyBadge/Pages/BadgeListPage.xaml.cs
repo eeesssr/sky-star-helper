@@ -548,7 +548,7 @@ public partial class BadgeListPage : SmoothScrollPage
         var panel = new StackPanel();
         panel.Children.Add(new System.Windows.Controls.TextBlock
         {
-            Text = "可以同时勾选多个分组。",
+            Text = "勾选加入，取消勾选移出。横线表示保留各徽章原有的分组。",
             Margin = new Thickness(0, 0, 0, 8),
             Opacity = 0.7,
         });
@@ -574,6 +574,6 @@ public partial class BadgeListPage : SmoothScrollPage
             DialogWidth = 360,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-        viewModel.SetSelectionGroups(boxes.Where(item => item.Box.IsChecked == true).Select(item => item.Id).ToList());
+        viewModel.SetSelectionGroups(boxes.ToDictionary(item => item.Id, item => item.Box.IsChecked));
     }
 }

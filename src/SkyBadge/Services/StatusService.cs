@@ -23,7 +23,8 @@ public sealed class StatusService
         if (!await _gate.WaitAsync(0)) return Current;
         try
         {
-            var status = await _injection.GetStatusAsync();
+            var status = AppServices.Debug.Enabled ? BadgeStatus.Empty : await _injection.GetStatusAsync();
+            if (AppServices.Debug.Enabled) status = BadgeStatus.Empty;
             Current = status;
             Changed?.Invoke(this, status);
             return status;

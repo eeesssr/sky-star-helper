@@ -992,8 +992,7 @@ public partial class BadgePage : SmoothScrollPage
             confirm.Dispatcher.BeginInvoke(() => AttachDeleteCooldown(confirm, () => ready = true, 3), DispatcherPriority.Loaded);
         if (await confirm.ShowAsync() != ContentDialogResult.Primary)
             return false;
-        viewModel.DeleteEdit();
-        return true;
+        return viewModel.DeleteEdit();
     }
 
     private static void AttachFade(ContentDialog dialog, Action<ContentDialogClosingEventArgs>? gate = null)

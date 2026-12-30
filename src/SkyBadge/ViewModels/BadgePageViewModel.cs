@@ -37,6 +37,30 @@ public sealed class BadgePageViewModel : ObservableObject
     private BadgeSortMode _listSortMode;
     private bool _listSortDescending;
     private bool _loadingBadges;
+    private readonly BadgeGroupStore _groupStore = new();
+    private string _loadError = string.Empty;
+
+    public string LoadError
+    {
+        get => _loadError;
+        private set
+        {
+            if (!SetProperty(ref _loadError, value)) return;
+            OnPropertyChanged(nameof(DataReady));
+            OnPropertyChanged(nameof(CanUseBadges));
+            OnPropertyChanged(nameof(HasLoadError));
+        }
+    }
+
+    public bool DataReady => LoadError.Length == 0;
+    public bool HasLoadError => !DataReady;
+
+    private void ReportError(string title, string detail)
+    {
+        _logger.Log($"{title}：{detail}", LogKind.Error);
+        if (Application.Current?.MainWindow is { IsVisible: true } window)
+            MessageBox.Show(window, detail, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
     private bool _isGridView;
     private bool _isMultiSelect;
     private int _selectedCount;
@@ -119,12 +143,16 @@ public sealed class BadgePageViewModel : ObservableObject
         PurgeTrashCommand = new RelayCommand<DeletedBadge>(RequestPurge);
         RefreshCommand = new AsyncRelayCommand(() => _status.RefreshAsync(), () => !IsBusy);
         InjectModuleCommand = new AsyncRelayCommand(
-            _coordinator.InjectModuleAsync, () => !IsBusy && (_gameDetected || AppServices.Debug.Enabled));
+            _coordinator.InjectModuleAsync, () => !IsBusy && _gameDetected && !AppServices.Debug.Enabled);
 
         _coordinator.BusyChanged += OnBusyChanged;
         _status.Changed += OnStatusChanged;
         AppServices.Debug.Changed += (_, _) =>
-            Application.Current?.Dispatcher.BeginInvoke(() => UpdateStatus(_status.Current, ready: true));
+        {
+            foreach (var badge in Items) badge.StopAuto();
+            UpdateStatus(BadgeStatus.Empty, ready: true);
+            (InjectModuleCommand as AsyncRelayCommand)?.RaiseCanExecuteChanged();
+        };
         AppServices.Hotkeys.Pressed += OnHotkeyPressed;
         AppServices.Hotkeys.Attached += BindAllHotkeys;
         AppPaths.DataDirectoryChanged += OnDataDirectoryChanged;
@@ -137,8 +165,6 @@ public sealed class BadgePageViewModel : ObservableObject
             WriteSortMode(AppPaths.BadgeListSortPath, _listSortMode, _listSortDescending);
         }
         _isGridView = ReadGridView();
-        _groups = new BadgeGroupStore().Load();
-        ReloadGroupChoices();
         LoadBadges();
         UpdateStatus(_status.Current);
 
@@ -277,7 +303,7 @@ public sealed class BadgePageViewModel : ObservableObject
 
     public bool ModuleReady => _moduleLoaded || AppServices.Debug.Enabled;
 
-    public bool CanUseBadges => !IsBusy && ModuleReady;
+    public bool CanUseBadges => DataReady && !IsBusy && ModuleReady;
 
     public bool StatusReady { get; private set; }
 
@@ -287,7 +313,7 @@ public sealed class BadgePageViewModel : ObservableObject
 
     public event EventHandler? InjectPromptRequested;
 
-    public Task PromptInjectModuleAsync() => _coordinator.InjectModuleAsync();
+    public Task PromptInjectModuleAsync() => AppServices.Debug.Enabled ? Task.CompletedTask : _coordinator.InjectModuleAsync();
 
     public bool IsBusy
     {
@@ -526,38 +552,62 @@ public sealed class BadgePageViewModel : ObservableObject
                || entry.Url.Contains(query, StringComparison.OrdinalIgnoreCase);
     }
 
-    private void LoadBadges()
+    internal void LoadBadges()
     {
-        var (book, path) = _links.Load();
+        LinkBook book;
+        string path;
+        try
+        {
+            var groups = _groupStore.Load();
+            var deleted = AppServices.Deleted.Snapshot();
+            (book, path) = _links.Load();
+            LoadError = string.Empty;
+            _groups = groups;
+            ReloadGroupChoices();
+            Trash.Clear();
+            foreach (var item in deleted) Trash.Add(item);
+            OnPropertyChanged(nameof(TrashEmpty));
+        }
+        catch (Exception ex)
+        {
+            var message = $"读取失败，已暂停写入。请检查文件，程序将自动重试。{ex.Message}";
+            if (LoadError != message) _logger.Log(message, LogKind.Error);
+            LoadError = message;
+            return;
+        }
+
         _badgesPath = path;
+        PendingPurge = null;
+        SelectedCount = 0;
+        RaiseBatchCommands();
         _timingFilled = false;
         _addedFilled = false;
         _loadingBadges = true;
         try
         {
-        Items.Clear();
-        var order = 0;
-        foreach (var entry in book.Entries)
-        {
-            entry.UseCount = UsageFor(entry);
-            if (!entry.AddedKnown)
+            Items.Clear();
+            var order = 0;
+            foreach (var entry in book.Entries)
             {
-                entry.AddedAt = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes(order);
-                entry.AddedKnown = true;
-                _addedFilled = true;
+                entry.UseCount = UsageFor(entry);
+                if (!entry.AddedKnown)
+                {
+                    entry.AddedAt = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes(order);
+                    entry.AddedKnown = true;
+                    _addedFilled = true;
+                }
+                order++;
+                if (!entry.TimingKnown)
+                {
+                    ApplyCatalogTiming(entry);
+                    entry.TimingKnown = true;
+                    _timingFilled = true;
+                }
+                ApplyIcon(entry);
+                Watch(entry);
+                Items.Add(entry);
             }
-            order++;
-            if (!entry.TimingKnown)
-            {
-                ApplyCatalogTiming(entry);
-                entry.TimingKnown = true;
-                _timingFilled = true;
-            }
-            ApplyIcon(entry);
-            Watch(entry);
-            Items.Add(entry);
-        }
-        _signature = AppPaths.Signature(path);
+            _signature = AppPaths.Signature(path);
         }
         finally
         {
@@ -569,37 +619,41 @@ public sealed class BadgePageViewModel : ObservableObject
         RefreshGroupLabels();
         ApplyManageSort();
         ApplyListSort();
-        if (_timingFilled || _addedFilled || Items.Any(entry => entry.IdGenerated))
+        if ((book.NeedsMigration && Items.Count > 0) || _timingFilled || _addedFilled || Items.Any(entry => entry.IdGenerated))
         {
             try
             {
-                _badgesPath = _links.Save(Items, _badgesPath);
-                _signature = AppPaths.Signature(_badgesPath);
+                SaveItems(Items);
             }
             catch (Exception ex)
             {
                 _logger.Log($"写入徽章标识失败：{ex.Message}", LogKind.Warning);
             }
         }
-        LoadTrash();
         BindAllHotkeys();
         _logger.Log($"已载入 {Items.Count} 个徽章（{path}）", LogKind.Dim);
     }
 
-    private void LoadTrash()
+    private void SaveItems(IEnumerable<BadgeEntry> entries)
     {
-        Trash.Clear();
-        foreach (var item in AppServices.Deleted.Snapshot())
-            Trash.Add(item);
-        OnPropertyChanged(nameof(TrashEmpty));
+        if (!DataReady || _badgesPath is null
+            || !string.Equals(_badgesPath, Path.GetFullPath(AppPaths.BadgesPath), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("当前数据尚未载入，请稍后再试。");
+        _links.Save(entries, _badgesPath);
+        _signature = AppPaths.Signature(_badgesPath);
     }
 
-    private void CheckExternalChange()
+    internal void CheckExternalChange()
     {
         if (IsBusy) return;
+        if (!DataReady)
+        {
+            LoadBadges();
+            return;
+        }
         var current = AppPaths.Signature(_badgesPath);
         if (current == _signature) return;
-        _logger.Log("检测到 badges.txt 被外部修改，已重新载入", LogKind.Dim);
+        _logger.Log("检测到 badges.txt 的外部修改，正在重新载入", LogKind.Dim);
         LoadBadges();
     }
 
@@ -615,11 +669,25 @@ public sealed class BadgePageViewModel : ObservableObject
 
     private void OnDataDirectoryChanged(object? sender, EventArgs e)
     {
-        Application.Current?.Dispatcher.BeginInvoke(() =>
+        // 目录设置在 UI 线程提交，立即切换，不能让旧集合在新路径上继续可写。
+        _badgesPath = null;
+        _signature = null;
+        _groups = [];
+        SelectedGroup = null;
+        PendingPurge = null;
+        if (IsEditing) CloseEdit();
+        _loadingBadges = true;
+        try
         {
-            LoadBadges();
-            _logger.Log("数据目录已切换，徽章列表已重新载入", LogKind.Dim);
-        });
+            Items.Clear();
+            ListItems.Clear();
+            Trash.Clear();
+            GroupChoices.Clear();
+            BindAllHotkeys();
+        }
+        finally { _loadingBadges = false; }
+        LoadBadges();
+        if (DataReady) _logger.Log("数据目录已切换，徽章和分组已重新载入", LogKind.Dim);
     }
 
     private void UpdateStatus(BadgeStatus status, bool ready = false)
@@ -648,8 +716,8 @@ public sealed class BadgePageViewModel : ObservableObject
         {
             (InjectModuleCommand as AsyncRelayCommand)?.RaiseCanExecuteChanged();
             (InjectCommand as AsyncRelayCommand<BadgeEntry>)?.RaiseCanExecuteChanged();
-            StatusTitle = "调试模式已开启。";
-            StatusDetail = "不检查游戏是否启动，也不要求注入成功。这次的使用次数只临时显示，关掉调试模式后会清掉。";
+            StatusTitle = "本地预览已开启";
+            StatusDetail = "使用徽章只会预览动画和计时。预览次数不会保存。";
             return;
         }
 
@@ -721,25 +789,21 @@ public sealed class BadgePageViewModel : ObservableObject
 
     private async Task<bool> InjectAsync(BadgeEntry? entry, bool silent = false)
     {
-        if (entry is null || entry.Celebrating) return false;
-        if (!AppServices.Debug.Enabled)
+        if (!DataReady || entry is null || entry.Celebrating || !Items.Contains(entry)) return false;
+        if (AppServices.Debug.Enabled)
+        {
+            entry.AddDebugUse();
+        }
+        else
         {
             if (!CanUseBadges)
             {
                 if (!silent) AskInjectPrompt();
                 return false;
             }
-            if (!await _coordinator.InjectEntryAsync(entry)) return false;
-        }
-        else if (AppServices.Injector.SkyPid(force: true) > 0 && File.Exists(AppPaths.DllPath))
-        {
-            await _coordinator.InjectEntryAsync(entry);
-        }
-
-        if (AppServices.Debug.Enabled)
-            entry.AddDebugUse();
-        else
+            if (!await _coordinator.InjectEntryAsync(entry) || !Items.Contains(entry)) return false;
             entry.UseCount = AppServices.Usage.Increment(entry.Id);
+        }
         entry.StartCycle();
         _clock.Start();
         return true;
@@ -753,7 +817,11 @@ public sealed class BadgePageViewModel : ObservableObject
             return;
         }
         var ok = await InjectAsync(entry, silent: true);
-        if (!entry.AutoRunning) return;
+        if (!entry.AutoRunning)
+        {
+            entry.FinishPausedRequest();
+            return;
+        }
         if (ok) entry.BeginAutoRetreat();
         else entry.DelayAuto(TimeSpan.FromSeconds(2));
     }
@@ -797,6 +865,7 @@ public sealed class BadgePageViewModel : ObservableObject
 
     public bool Add()
     {
+        if (!DataReady) return false;
         var name = AddName.Trim().Replace("\r", " ").Replace("\n", " ").Trim();
         var url = AddUrl.Trim();
         var nameMissing = name.Length == 0;
@@ -814,7 +883,7 @@ public sealed class BadgePageViewModel : ObservableObject
             return false;
         }
         ClearAddFieldErrors();
-        if (_urlHintIsError) return false;
+        if (_urlHintIsError || !LinksService.CheckUrl(url).ok) return false;
         if (LinksService.ParseText(name).Count > 0 || name.StartsWith('#')
             || name.StartsWith("//", StringComparison.Ordinal))
         {
@@ -829,7 +898,7 @@ public sealed class BadgePageViewModel : ObservableObject
                 MessageBoxButton.OK, MessageBoxImage.Warning);
             return false;
         }
-        if (_urlAlreadyAdded) return false;
+        if (_urlAlreadyAdded || Items.Any(item => item.Url == url)) return false;
 
         var entry = new BadgeEntry(name, url)
         {
@@ -844,7 +913,7 @@ public sealed class BadgePageViewModel : ObservableObject
         Items.Add(entry);
         try
         {
-            _badgesPath = _links.Save(Items, _badgesPath);
+            SaveItems(Items);
         }
         catch (Exception ex)
         {
@@ -854,7 +923,6 @@ public sealed class BadgePageViewModel : ObservableObject
             return false;
         }
 
-        _signature = AppPaths.Signature(_badgesPath);
         _nameIsAuto = false;
         _fillingName = true;
         AddName = string.Empty;
@@ -904,26 +972,15 @@ public sealed class BadgePageViewModel : ObservableObject
             return;
         }
 
-        SetUrlAlreadyAdded(Items.Any(entry => string.Equals(entry.Url, text, StringComparison.OrdinalIgnoreCase)));
+        SetUrlAlreadyAdded(Items.Any(entry => string.Equals(entry.Url, text, StringComparison.Ordinal)));
         if (_urlAlreadyAdded)
         {
             SetUrlHint("此链接已添加", error: true, warn: false);
             return;
         }
 
-        if (!text.Contains(LinksService.SkyHost, StringComparison.OrdinalIgnoreCase))
-        {
-            SetUrlHint($"主机不是 {LinksService.SkyHost}，确认这是光遇徽章链接", error: false, warn: true);
-            return;
-        }
-
-        if (!text.Contains("?s=", StringComparison.OrdinalIgnoreCase))
-        {
-            SetUrlHint("缺少 s= 参数，可能不是完整的徽章链接", error: false, warn: true);
-            return;
-        }
-
-        SetUrlHint(string.Empty, error: false, warn: false);
+        var (ok, note) = LinksService.CheckUrl(text);
+        SetUrlHint(note, error: !ok, warn: false);
     }
 
     private void SetUrlAlreadyAdded(bool added)
@@ -968,7 +1025,7 @@ public sealed class BadgePageViewModel : ObservableObject
 
     private void Edit(BadgeEntry? entry)
     {
-        if (entry is null) return;
+        if (!DataReady || entry is null || !Items.Contains(entry)) return;
         _editing = entry;
         EditName = entry.Name;
         EditUrl = entry.Url;
@@ -994,14 +1051,20 @@ public sealed class BadgePageViewModel : ObservableObject
     public event EventHandler? EditRequested;
     public event EventHandler? HistoryRequested;
 
+    private bool IsCurrentEdit()
+    {
+        if (DataReady && _editing is not null && Items.Contains(_editing)) return true;
+        ReportError("编辑已过期", "徽章列表已在外部更新，请取消编辑并重新打开该徽章。");
+        return false;
+    }
+
     public bool SaveEdit()
     {
-        if (_editing is null) return false;
+        if (!IsCurrentEdit() || _editing is null) return false;
         var error = ValidateEdit(_editing, EditName, EditUrl);
         if (!string.IsNullOrEmpty(error))
         {
-            if (error != "已取消保存。")
-                MessageBox.Show(error, "无法保存", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(error, "无法保存", MessageBoxButton.OK, MessageBoxImage.Warning);
             return false;
         }
         var durationOk = TryReadClock(EditDurationMinutes, EditDurationSeconds, out var duration, out var durationError);
@@ -1032,7 +1095,7 @@ public sealed class BadgePageViewModel : ObservableObject
         var oldHotkey = entry.Hotkey;
         var oldIcon = AppServices.IconChoices.Get(entry.Url);
         var oldModified = entry.ModifiedAt;
-        var newName = EditName.Trim();
+        var newName = EditName.Replace("\r", " ").Replace("\n", " ").Trim();
         var newUrl = EditUrl.Trim();
         var newHotkey = string.IsNullOrEmpty(hotkey) ? null : hotkey;
         var contentChanged = oldName != newName
@@ -1052,7 +1115,7 @@ public sealed class BadgePageViewModel : ObservableObject
             entry.ModifiedAt = DateTime.UtcNow;
         try
         {
-            _badgesPath = _links.Save(Items, _badgesPath);
+            SaveItems(Items);
         }
         catch (Exception ex)
         {
@@ -1073,7 +1136,7 @@ public sealed class BadgePageViewModel : ObservableObject
             entry.Hotkey = oldHotkey;
             if (!contentChanged)
                 entry.ModifiedAt = oldModified;
-            try { _badgesPath = _links.Save(Items, _badgesPath); } catch { }
+            try { SaveItems(Items); } catch (Exception ex) { ReportError("还原快捷键失败", ex.Message); }
             entry.HotkeyWarning = AppServices.Hotkeys.TryBind(entry.Id, entry.Hotkey, out var restoreError)
                 ? null
                 : restoreError;
@@ -1090,7 +1153,6 @@ public sealed class BadgePageViewModel : ObservableObject
         if (changed)
             PushPrevious(entry, oldModified, oldName, oldUrl, oldIcon, oldCooldown, oldDuration, oldHotkey);
         ApplyIcon(entry);
-        _signature = AppPaths.Signature(_badgesPath);
         ItemsView.Refresh();
         _logger.Log($"已更新：{entry.Name}", LogKind.Dim);
         CloseEdit();
@@ -1101,10 +1163,8 @@ public sealed class BadgePageViewModel : ObservableObject
 
     public bool DeleteEdit()
     {
-        if (_editing is null) return false;
-        var entry = _editing;
+        if (!IsCurrentEdit() || _editing is null || !RemoveEntry(_editing)) return false;
         CloseEdit();
-        RemoveEntry(entry);
         return true;
     }
 
@@ -1138,7 +1198,15 @@ public sealed class BadgePageViewModel : ObservableObject
         }
 
         var currentIcon = AppServices.IconChoices.Get(_editing.Url);
-        foreach (var revision in AppServices.History.For(_editing.Id))
+        IReadOnlyList<BadgeRevision> revisions;
+        try { revisions = AppServices.History.For(_editing.Id); }
+        catch (Exception ex)
+        {
+            ReportError("读取历史失败", ex.Message);
+            OnPropertyChanged(nameof(EditHistoryEmpty));
+            return;
+        }
+        foreach (var revision in revisions)
         {
             var same = RevisionMatches(_editing, currentIcon, revision);
             EditHistory.Add(new BadgeRevisionRow
@@ -1154,15 +1222,14 @@ public sealed class BadgePageViewModel : ObservableObject
 
     private void RestoreHistory(BadgeRevisionRow? row)
     {
-        if (row is not { CanRestore: true } || _editing is null) return;
+        if (row is not { CanRestore: true } || !IsCurrentEdit() || _editing is null) return;
         var entry = _editing;
         var revision = row.Revision;
         if (!string.Equals(revision.BadgeId, entry.Id, StringComparison.OrdinalIgnoreCase)) return;
         var error = ValidateEdit(entry, revision.Name, revision.Url);
         if (!string.IsNullOrEmpty(error))
         {
-            if (error != "已取消保存。")
-                MessageBox.Show(error, "无法恢复", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(error, "无法恢复", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -1190,7 +1257,7 @@ public sealed class BadgePageViewModel : ObservableObject
         entry.ModifiedAt = DateTime.UtcNow;
         try
         {
-            _badgesPath = _links.Save(Items, _badgesPath);
+            SaveItems(Items);
         }
         catch (Exception ex)
         {
@@ -1221,7 +1288,7 @@ public sealed class BadgePageViewModel : ObservableObject
             entry.HotkeyWarning = AppServices.Hotkeys.TryBind(entry.Id, entry.Hotkey, out var restoreError)
                 ? null
                 : restoreError;
-            try { _badgesPath = _links.Save(Items, _badgesPath); } catch { }
+            try { SaveItems(Items); } catch (Exception ex) { ReportError("还原快捷键失败", ex.Message); }
             MessageBox.Show((hotkeyError ?? "快捷键已被其他程序占用。") + "\n其余内容已恢复。",
                 "快捷键冲突", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
@@ -1245,14 +1312,13 @@ public sealed class BadgePageViewModel : ObservableObject
         _editIconTouched = false;
         RefreshEditPreview();
         OnPropertyChanged(nameof(EditModifiedText));
-        _signature = AppPaths.Signature(_badgesPath);
         ItemsView.Refresh();
         ListPageView.Refresh();
         ReloadEditHistory();
         _logger.Log($"已恢复：{entry.Name}", LogKind.Dim);
     }
 
-    private static void PushPrevious(
+    private void PushPrevious(
         BadgeEntry entry,
         DateTime? savedAt,
         string name,
@@ -1262,17 +1328,24 @@ public sealed class BadgePageViewModel : ObservableObject
         int? duration,
         string? hotkey)
     {
-        AppServices.History.Push(new BadgeRevision
+        try
         {
-            BadgeId = entry.Id,
-            SavedAt = savedAt ?? (entry.AddedKnown ? entry.AddedAt : DateTime.UtcNow),
-            Name = name,
-            Url = url,
-            IconKey = iconKey,
-            CooldownSeconds = cooldown,
-            DurationSeconds = duration,
-            Hotkey = hotkey,
-        });
+            AppServices.History.Push(new BadgeRevision
+            {
+                BadgeId = entry.Id,
+                SavedAt = savedAt ?? (entry.AddedKnown ? entry.AddedAt : DateTime.UtcNow),
+                Name = name,
+                Url = url,
+                IconKey = iconKey,
+                CooldownSeconds = cooldown,
+                DurationSeconds = duration,
+                Hotkey = hotkey,
+            });
+        }
+        catch (Exception ex)
+        {
+            ReportError("已保存，但未写入历史", ex.Message);
+        }
     }
 
     private static bool RevisionMatches(BadgeEntry entry, string? iconKey, BadgeRevision revision)
@@ -1335,15 +1408,12 @@ public sealed class BadgePageViewModel : ObservableObject
             return "已经有同名徽章了，换个名字。";
         if (Items.Any(e => !ReferenceEquals(e, entry) && e.Url == url))
             return "这个链接已经添加过了。";
-        if (!string.IsNullOrEmpty(note)
-            && MessageBox.Show(note + "\n\n仍然保存？", "确认",
-                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
-            return "已取消保存。";
         return null;
     }
 
-    private void RemoveEntry(BadgeEntry entry)
+    private bool RemoveEntry(BadgeEntry entry)
     {
+        if (!DataReady || !Items.Contains(entry)) return false;
         var archived = new DeletedBadge
         {
             Id = entry.Id,
@@ -1358,25 +1428,30 @@ public sealed class BadgePageViewModel : ObservableObject
             ModifiedAt = entry.ModifiedAt,
             DeletedAt = DateTime.Now,
         };
-        AppServices.Hotkeys.Release(entry.Id);
-        foreach (var group in _groups)
-            group.BadgeIds.Remove(entry.Id);
-        SaveGroups();
-        Items.Remove(entry);
+        // 先保留恢复副本，再提交新列表。失败时原集合、顺序、快捷键和分组均未改动。
         try
         {
-            _badgesPath = _links.Save(Items, _badgesPath);
+            AppServices.Deleted.Add(archived);
+            try { SaveItems(Items.Where(item => item != entry)); }
+            catch
+            {
+                AppServices.Deleted.Remove(archived);
+                throw;
+            }
         }
         catch (Exception ex)
         {
-            Items.Add(entry);
-            AppServices.Hotkeys.TryBind(entry.Id, entry.Hotkey, out _);
-            MessageBox.Show(ex.ToString(), "保存失败", MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
+            ReportError("删除失败，原徽章已保留", ex.Message);
+            return false;
         }
 
-        _signature = AppPaths.Signature(_badgesPath);
-        AppServices.Deleted.Add(archived);
+        AppServices.Hotkeys.Release(entry.Id);
+        Items.Remove(entry);
+        if (_groups.Any(group => group.BadgeIds.Contains(entry.Id)))
+        {
+            foreach (var group in _groups) group.BadgeIds.Remove(entry.Id);
+            SaveGroups();
+        }
         AppServices.Usage.Remove(entry.Id);
         AppServices.IconChoices.Remove(entry.Url);
         Trash.Insert(0, archived);
@@ -1385,12 +1460,13 @@ public sealed class BadgePageViewModel : ObservableObject
         OnPropertyChanged(nameof(IsEmpty));
         ItemsView.Refresh();
         _logger.Log($"已移入最近删除：{entry.Name}", LogKind.Dim);
+        return true;
     }
 
     private void RestoreTrash(DeletedBadge? item)
     {
-        if (item is null) return;
-        if (Items.Any(entry => entry.Url == item.Url))
+        if (!DataReady || item is null || !Trash.Contains(item)) return;
+        if (Items.Any(entry => entry.Id == item.Id || entry.Url == item.Url))
         {
             MessageBox.Show("这个链接已经在徽章列表里。", "无法恢复",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -1432,7 +1508,7 @@ public sealed class BadgePageViewModel : ObservableObject
         Items.Add(entry);
         try
         {
-            _badgesPath = _links.Save(Items, _badgesPath);
+            SaveItems(Items);
         }
         catch (Exception ex)
         {
@@ -1443,11 +1519,14 @@ public sealed class BadgePageViewModel : ObservableObject
             return;
         }
 
-        _signature = AppPaths.Signature(_badgesPath);
         if (!string.IsNullOrWhiteSpace(entry.Hotkey))
             AppServices.Hotkeys.TryBind(entry.Id, entry.Hotkey, out _);
-        AppServices.Deleted.Remove(item);
-        Trash.Remove(item);
+        try
+        {
+            AppServices.Deleted.Remove(item);
+            Trash.Remove(item);
+        }
+        catch (Exception ex) { ReportError("徽章已恢复，最近删除副本仍保留", ex.Message); }
         OnPropertyChanged(nameof(TrashEmpty));
         OnPropertyChanged(nameof(CountText));
         OnPropertyChanged(nameof(IsEmpty));
@@ -1468,9 +1547,19 @@ public sealed class BadgePageViewModel : ObservableObject
     {
         var item = PendingPurge;
         PendingPurge = null;
-        if (item is null) return;
-        AppServices.Deleted.Remove(item);
-        AppServices.Usage.Remove(item.Id);
+        if (!DataReady || item is null || !Trash.Contains(item)) return;
+        try
+        {
+            bool restored = Items.Any(entry => entry.Id == item.Id);
+            if (!restored) AppServices.History.Remove(item.Id);
+            AppServices.Deleted.Remove(item);
+            if (!restored) AppServices.Usage.Remove(item.Id);
+        }
+        catch (Exception ex)
+        {
+            ReportError("未能完成彻底删除", ex.Message);
+            return;
+        }
         Trash.Remove(item);
         OnPropertyChanged(nameof(TrashEmpty));
         _logger.Log($"已彻底删除：{item.Name}", LogKind.Dim);
@@ -1489,6 +1578,7 @@ public sealed class BadgePageViewModel : ObservableObject
 
     public bool CommitImport()
     {
+        if (!DataReady) return false;
         if (string.IsNullOrWhiteSpace(ImportText))
         {
             MessageBox.Show("先粘贴要导入的徽章。", "批量导入",
@@ -1538,7 +1628,7 @@ public sealed class BadgePageViewModel : ObservableObject
         }
         try
         {
-            _badgesPath = _links.Save(Items, _badgesPath);
+            SaveItems(Items);
         }
         catch (Exception ex)
         {
@@ -1547,7 +1637,6 @@ public sealed class BadgePageViewModel : ObservableObject
             return false;
         }
 
-        _signature = AppPaths.Signature(_badgesPath);
         ImportText = string.Empty;
         OnPropertyChanged(nameof(CountText));
         OnPropertyChanged(nameof(IsEmpty));
@@ -1637,6 +1726,7 @@ public sealed class BadgePageViewModel : ObservableObject
             if (entry.Tick()) alive = true;
             if (entry.AutoRunning)
             {
+                if (!DataReady) { entry.StopAuto(); continue; }
                 if (!ModuleReady)
                 {
                     entry.StopAuto();
@@ -1737,6 +1827,12 @@ public sealed class BadgePageViewModel : ObservableObject
             return false;
         }
 
+        if ((long)minutes * 60 + seconds > int.MaxValue)
+        {
+            total = null;
+            error = "时间过长，请缩短后重试。";
+            return false;
+        }
         total = minutes * 60 + seconds;
         error = null;
         return true;
@@ -1872,6 +1968,8 @@ public sealed class BadgePageViewModel : ObservableObject
     private void OnBadgeItemsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
     {
         if (_loadingBadges) return;
+        SelectedCount = Items.Count(item => item.IsSelected);
+        RaiseBatchCommands();
         switch (e.Action)
         {
             case System.Collections.Specialized.NotifyCollectionChangedAction.Add:
@@ -2020,8 +2118,7 @@ public sealed class BadgePageViewModel : ObservableObject
     {
         try
         {
-            _badgesPath = _links.Save(Items, _badgesPath);
-            _signature = AppPaths.Signature(_badgesPath);
+            SaveItems(Items);
         }
         catch (Exception ex)
         {
@@ -2190,7 +2287,7 @@ public sealed class BadgePageViewModel : ObservableObject
                 group.BadgeIds.Add(entry.Id);
         }
         _groups.Add(group);
-        SaveGroups();
+        if (!SaveGroups()) return false;
         RefreshGroupLabels();
         ReloadGroupChoices(includeSelection ? group.Id : SelectedGroup?.Id);
         return true;
@@ -2209,7 +2306,7 @@ public sealed class BadgePageViewModel : ObservableObject
         if (_groups.Any(item => item.Id != id && string.Equals(item.Name, trimmed, StringComparison.OrdinalIgnoreCase)))
             return false;
         group.Name = trimmed;
-        SaveGroups();
+        if (!SaveGroups()) return false;
         RefreshGroupLabels();
         ReloadGroupChoices(SelectedGroup?.Id);
         return true;
@@ -2218,40 +2315,37 @@ public sealed class BadgePageViewModel : ObservableObject
     public void DeleteGroup(string id)
     {
         _groups.RemoveAll(group => group.Id == id);
-        SaveGroups();
+        if (!SaveGroups()) return;
         RefreshGroupLabels();
         ReloadGroupChoices(SelectedGroup?.Id);
     }
 
-    public IReadOnlyList<(string Id, string Name, bool Checked)> GroupMembershipOptions()
+    public IReadOnlyList<(string Id, string Name, bool? Checked)> GroupMembershipOptions()
     {
         var selected = Items.Where(item => item.IsSelected).Select(item => item.Id).ToList();
-        return _groups
-            .Select(group => (group.Id, group.Name, selected.Count > 0 && selected.All(group.BadgeIds.Contains)))
-            .ToList();
+        return _groups.Select(group =>
+        {
+            var count = selected.Count(group.BadgeIds.Contains);
+            bool? state = count == 0 ? false : count == selected.Count ? true : null;
+            return (group.Id, group.Name, state);
+        }).ToList();
     }
 
-    public void SetSelectionGroups(IReadOnlyCollection<string> groupIds)
+    public void SetSelectionGroups(IReadOnlyDictionary<string, bool?> choices)
     {
         var selected = Items.Where(item => item.IsSelected).Select(item => item.Id).ToHashSet();
-        if (selected.Count == 0) return;
-        var chosen = groupIds.ToHashSet();
+        if (selected.Count == 0 || !DataReady) return;
         foreach (var group in _groups)
         {
-            if (chosen.Contains(group.Id))
+            if (!choices.TryGetValue(group.Id, out var choice) || choice is null) continue;
+            if (choice.Value)
             {
                 foreach (var id in selected)
-                {
-                    if (!group.BadgeIds.Contains(id))
-                        group.BadgeIds.Add(id);
-                }
+                    if (!group.BadgeIds.Contains(id)) group.BadgeIds.Add(id);
             }
-            else
-            {
-                group.BadgeIds.RemoveAll(selected.Contains);
-            }
+            else group.BadgeIds.RemoveAll(selected.Contains);
         }
-        SaveGroups();
+        if (!SaveGroups()) return;
         RefreshGroupLabels();
         ListPageView.Refresh();
     }
@@ -2269,7 +2363,7 @@ public sealed class BadgePageViewModel : ObservableObject
         var group = ActiveGroup();
         if (group is null) return;
         group.BadgeIds.RemoveAll(id => Items.Any(item => item.IsSelected && item.Id == id));
-        SaveGroups();
+        if (!SaveGroups()) return;
         RefreshGroupLabels();
         ListPageView.Refresh();
     }
@@ -2293,12 +2387,14 @@ public sealed class BadgePageViewModel : ObservableObject
 
     private async Task UseSequenceAsync(IReadOnlyList<BadgeEntry> entries)
     {
-        if (entries.Count == 0 || _batchUsing) return;
+        if (entries.Count == 0 || _batchUsing || !DataReady) return;
+        var preview = AppServices.Debug.Enabled;
         IsBatchUsing = true;
         try
         {
             for (var index = 0; index < entries.Count; index++)
             {
+                if (preview != AppServices.Debug.Enabled || !DataReady) break;
                 await InjectAsync(entries[index]);
                 if (index < entries.Count - 1)
                     await Task.Delay(TimeSpan.FromMilliseconds(1500));
@@ -2320,7 +2416,23 @@ public sealed class BadgePageViewModel : ObservableObject
         SelectedGroup = GroupChoices.FirstOrDefault(choice => choice.Id == selected) ?? GroupChoices[0];
     }
 
-    private void SaveGroups() => new BadgeGroupStore().Save(_groups);
+    private bool SaveGroups()
+    {
+        try
+        {
+            if (!DataReady) throw new IOException("分组尚未载入，请稍后重试。");
+            _groupStore.Save(_groups);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            var error = $"分组未保存，正在重新载入。{ex.Message}";
+            LoadError = error;
+            LoadBadges();
+            ReportError("保存分组失败", error);
+            return false;
+        }
+    }
 
     private void RaiseBatchCommands()
     {

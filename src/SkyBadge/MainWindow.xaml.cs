@@ -42,6 +42,7 @@ public partial class MainWindow
         Closing += OnClosing;
         Closed += OnClosed;
         AppServices.Status.Changed += OnStatusChanged;
+        AppServices.Debug.Changed += (_, _) => UpdateStatus(BadgeStatus.Empty);
         AppServices.Coordinator.BusyChanged += OnBusyChanged;
         RootNavigation.Navigated += OnNavigated;
         RootNavigation.SelectionChanged += (_, _) =>
@@ -474,6 +475,11 @@ public partial class MainWindow
 
     private void UpdateStatus(BadgeStatus status)
     {
+        if (AppServices.Debug.Enabled)
+        {
+            FooterStatus.Text = "本地预览 · 使用徽章不会连接游戏，列表编辑会保存";
+            return;
+        }
         var text = status.Pid switch
         {
             0 => "未检测到 Sky.exe",

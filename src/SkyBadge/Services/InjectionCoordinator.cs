@@ -26,7 +26,7 @@ public sealed class InjectionCoordinator
 
     public async Task<bool> InjectEntryAsync(BadgeEntry entry)
     {
-        if (!await _gate.WaitAsync(0)) return false;
+        if (AppServices.Debug.Enabled || !await _gate.WaitAsync(0)) return false;
         SetBusy(true);
         var success = false;
         _logger.Log($"===== {entry.Name} =====");
@@ -60,7 +60,7 @@ public sealed class InjectionCoordinator
 
     public async Task InjectModuleAsync()
     {
-        if (!await _gate.WaitAsync(0)) return;
+        if (AppServices.Debug.Enabled || !await _gate.WaitAsync(0)) return;
         SetBusy(true);
         _logger.Log("===== 注入模块 =====");
         try
@@ -87,7 +87,7 @@ public sealed class InjectionCoordinator
 
     public async Task DiagnoseAsync()
     {
-        if (!await _gate.WaitAsync(0)) return;
+        if (AppServices.Debug.Enabled || !await _gate.WaitAsync(0)) return;
         SetBusy(true);
         _logger.Log("===== 诊断 =====");
         try

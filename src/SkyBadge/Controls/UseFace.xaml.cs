@@ -24,7 +24,6 @@ public partial class UseFace : UserControl
     private int _seenPulse;
     private int _playId;
     private bool _playing;
-    private bool _followCooldown;
     private bool _holdBlue;
     private bool _barPaint;
     private readonly RectangleGeometry _lightClip = new();
@@ -34,7 +33,14 @@ public partial class UseFace : UserControl
         InitializeComponent();
         DataContextChanged += (_, _) => Hook();
         Loaded += (_, _) => Hook();
-        Unloaded += (_, _) => StopBarPaint();
+        Unloaded += (_, _) =>
+        {
+            StopBarPaint();
+            if (_entry is not null) _entry.PropertyChanged -= OnEntryChanged;
+            _entry = null;
+            _playId++;
+            _playing = _holdBlue = false;
+        };
         SizeChanged += (_, _) => ApplyBlue();
     }
 
@@ -45,7 +51,6 @@ public partial class UseFace : UserControl
         {
             _playId++;
             _playing = false;
-            _followCooldown = false;
         }
         if (_entry is not null) _entry.PropertyChanged -= OnEntryChanged;
         _entry = next;
@@ -75,7 +80,6 @@ public partial class UseFace : UserControl
         if (_entry is null) return;
         var playId = ++_playId;
         _playing = true;
-        _followCooldown = false;
         var entry = _entry;
         entry.SetPaintSecondary(false);
         var willCool = entry.CooldownSeconds is int seconds && seconds > 0;
@@ -110,7 +114,6 @@ public partial class UseFace : UserControl
                 Bail(playId);
                 return;
             }
-            entry.EndCelebrate();
             _playing = false;
             return;
         }
@@ -137,12 +140,10 @@ public partial class UseFace : UserControl
         Clear(HandRotateLight, RotateTransform.AngleProperty);
         HandRotate.Angle = 0;
         HandRotateLight.Angle = 0;
-        entry.EndCelebrate();
         ShowSplit();
         SetIcons(check: false, clock: true);
         Label.Text = "冷却中";
         LabelLight.Text = "冷却中";
-        _followCooldown = true;
         _playing = false;
         WatchBar();
     }
@@ -233,7 +234,6 @@ public partial class UseFace : UserControl
         var entry = _entry;
         var playId = ++_playId;
         _playing = true;
-        _followCooldown = false;
         await EaseBackToUse(entry, playId, fadeCheck: false);
         if (!Still(entry, playId))
         {
@@ -339,7 +339,6 @@ public partial class UseFace : UserControl
         if (_entry is null || _holdBlue) return;
         if (_entry.ShowCoolingChrome)
         {
-            _followCooldown = true;
             WhitePlate.Opacity = 0;
             PaintFollow(_entry.CooldownRatio);
             return;
@@ -369,7 +368,6 @@ public partial class UseFace : UserControl
         if (playId != _playId) return;
         _playing = false;
         _holdBlue = false;
-        _followCooldown = false;
         ApplyRest();
     }
 
@@ -422,7 +420,6 @@ public partial class UseFace : UserControl
         Label.Text = "冷却中";
         LabelLight.Text = "冷却中";
         WhitePlate.Opacity = 0;
-        _followCooldown = true;
         SetBlue(_entry?.CooldownRatio ?? 0);
         WatchBar();
     }

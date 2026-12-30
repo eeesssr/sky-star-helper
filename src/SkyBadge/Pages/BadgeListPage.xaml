@@ -15,7 +15,10 @@
         <StackPanel Margin="32,24,32,32" MaxWidth="1120" HorizontalAlignment="Stretch">
             <TextBlock Text="徽章列表" Style="{StaticResource PageTitle}" />
 
-            <ui:Card Padding="20" Margin="0,0,0,16">
+            <TextBlock Text="{Binding LoadError}" TextWrapping="Wrap" Margin="0,0,0,12"
+                       Visibility="{Binding HasLoadError, Converter={StaticResource BoolToVisibility}}"
+                       Foreground="{DynamicResource SystemFillColorCriticalBrush}" />
+            <ui:Card IsEnabled="{Binding DataReady}" Padding="20" Margin="0,0,0,16">
                 <StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                         <ui:Button Content="列表" Height="32" Padding="12,0" Margin="0,0,8,0"

@@ -55,7 +55,7 @@
                                    Icon="{ui:SymbolIcon PlugConnected24}"
                                    Height="34" Padding="12,4" Margin="8,0,0,0"
                                    Command="{Binding InjectModuleCommand}" />
-                        <ui:Button Content="诊断" Appearance="Secondary"
+                        <ui:Button Content="只读诊断" Appearance="Secondary"
                                    Icon="{ui:SymbolIcon Wrench24}"
                                    Height="34" Padding="12,4" Margin="8,0,0,0"
                                    Command="{Binding DiagnoseCommand}" />

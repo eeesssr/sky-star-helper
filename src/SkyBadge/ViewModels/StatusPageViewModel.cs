@@ -21,12 +21,15 @@ public sealed class StatusPageViewModel : ObservableObject
         _coordinator = AppServices.Coordinator;
         RefreshCommand = new AsyncRelayCommand(() => _status.RefreshAsync(), () => !IsBusy);
         InjectModuleCommand = new AsyncRelayCommand(
-            _coordinator.InjectModuleAsync, () => !IsBusy && (_gameDetected || AppServices.Debug.Enabled));
-        DiagnoseCommand = new AsyncRelayCommand(_coordinator.DiagnoseAsync, () => !IsBusy);
+            _coordinator.InjectModuleAsync, () => !IsBusy && _gameDetected && !AppServices.Debug.Enabled);
+        DiagnoseCommand = new AsyncRelayCommand(_coordinator.DiagnoseAsync, () => !IsBusy && !AppServices.Debug.Enabled);
         _status.Changed += OnStatusChanged;
         AppServices.Debug.Changed += (_, _) =>
-            Application.Current?.Dispatcher.BeginInvoke(() =>
-                (InjectModuleCommand as AsyncRelayCommand)?.RaiseCanExecuteChanged());
+        {
+            (InjectModuleCommand as AsyncRelayCommand)?.RaiseCanExecuteChanged();
+            (DiagnoseCommand as AsyncRelayCommand)?.RaiseCanExecuteChanged();
+            UpdateRows(BadgeStatus.Empty);
+        };
         _coordinator.BusyChanged += OnBusyChanged;
         UpdateRows(_status.Current);
     }
@@ -69,6 +72,11 @@ public sealed class StatusPageViewModel : ObservableObject
         }
 
         Rows.Clear();
+        if (AppServices.Debug.Enabled)
+        {
+            Rows.Add(new StatusRow(SymbolRegular.ShieldCheckmark24, "本地预览", "已开启，不连接游戏", StatusTone.Ok));
+            return;
+        }
 
         var gameText = status.Pid switch
         {

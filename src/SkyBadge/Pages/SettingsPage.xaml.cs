@@ -52,7 +52,7 @@ public partial class SettingsPage : SmoothScrollPage
         var dialog = new ContentDialog(window.DialogHostControl)
         {
             Title = "开启调试模式",
-            Content = "开启后不检查游戏有没有启动，也不要求注入成功。本次关闭程序后会自动关掉。要开启吗？",
+            Content = "本地预览只模拟徽章效果和计时，预览次数不会保存。编辑、删除和分组仍会保存到当前目录。退出程序后自动关闭。",
             PrimaryButtonText = "开启",
             CloseButtonText = "取消",
             PrimaryButtonAppearance = ControlAppearance.Secondary,

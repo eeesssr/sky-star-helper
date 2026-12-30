@@ -57,7 +57,7 @@ public readonly record struct HotkeyGesture(ModifierKeys Modifiers, Key Key)
         var modifiers = ModifierKeys.None;
         for (var i = 0; i < parts.Length - 1; i++)
         {
-            modifiers |= parts[i].ToLowerInvariant() switch
+            var modifier = parts[i].ToLowerInvariant() switch
             {
                 "ctrl" or "control" => ModifierKeys.Control,
                 "alt" => ModifierKeys.Alt,
@@ -65,9 +65,23 @@ public readonly record struct HotkeyGesture(ModifierKeys Modifiers, Key Key)
                 "shift" => ModifierKeys.Shift,
                 _ => ModifierKeys.None,
             };
+            if (modifier == ModifierKeys.None)
+            {
+                error = "无法识别修饰键。";
+                return false;
+            }
+            modifiers |= modifier;
         }
 
-        if (!Enum.TryParse<Key>(parts[^1], ignoreCase: true, out var key) || key == Key.None)
+        // Enum.TryParse 会把 "3" 解析成枚举值 Tab，而不是主键盘 D3。
+        var token = parts[^1];
+        if (token.Length == 1 && char.IsAsciiDigit(token[0])) token = "D" + token;
+        else if (token.Length == 4 && token.StartsWith("Num", StringComparison.OrdinalIgnoreCase)
+            && char.IsAsciiDigit(token[3])) token = "NumPad" + token[3];
+        if (!char.IsAsciiLetter(token[0]) || token.Contains(',')
+            || !Enum.TryParse<Key>(token, ignoreCase: true, out var key) || !Enum.IsDefined(key)
+            || key is Key.None or Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt
+                or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin)
         {
             error = "无法识别这个按键。";
             return false;

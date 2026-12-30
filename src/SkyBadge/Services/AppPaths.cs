@@ -45,18 +45,12 @@ public static class AppPaths
         }
     }
 
-    /// <summary>默认数据目录，放在用户目录里，重装程序不会清掉。</summary>
-    public static string DefaultUserDataDir
-    {
-        get
-        {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "SkySaki", "SkyBadge");
-            Directory.CreateDirectory(dir);
-            return dir;
-        }
-    }
+    // 测试程序可在加载任何服务前设置进程内目录，正式程序沿用原有位置。
+    private static string LocalRoot => AppContext.GetData("SkyBadge.LocalRoot") as string
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SkySaki", "SkyBadge");
+
+    public static string DefaultUserDataDir => Directory.CreateDirectory(LocalRoot).FullName;
 
     /// <summary>可更改的数据目录：badges.txt 与 config.json 存放位置。</summary>
     public static string UserDataDir
@@ -97,9 +91,7 @@ public static class AppPaths
         {
             var env = Environment.GetEnvironmentVariable("SKY_BADGE_SETTINGS");
             if (!string.IsNullOrWhiteSpace(env)) return Path.GetFullPath(env);
-            return Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "SkySaki", "SkyBadge", "settings.json");
+            return Path.Combine(LocalRoot, "settings.json");
         }
     }
 
@@ -108,33 +100,19 @@ public static class AppPaths
     public static string ConfigPath => Path.Combine(UserDataDir, "config.json");
     public static string ReadmePath => Path.Combine(AppDir, "使用说明.txt");
 
-    public static string AppearancePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "SkySaki", "SkyBadge", "appearance.json");
+    public static string AppearancePath => Path.Combine(LocalRoot, "appearance.json");
 
-    public static string BadgeViewPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "SkySaki", "SkyBadge", "badge-view.txt");
+    public static string BadgeViewPath => Path.Combine(LocalRoot, "badge-view.txt");
 
-    public static string BadgeSortPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "SkySaki", "SkyBadge", "badge-sort.txt");
+    public static string BadgeSortPath => Path.Combine(LocalRoot, "badge-sort.txt");
 
-    public static string BadgeListSortPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "SkySaki", "SkyBadge", "badge-list-sort.txt");
+    public static string BadgeListSortPath => Path.Combine(LocalRoot, "badge-list-sort.txt");
 
-    public static string WheelPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "SkySaki", "SkyBadge", "wheel.txt");
+    public static string WheelPath => Path.Combine(LocalRoot, "wheel.txt");
 
-    public static string BadgeListOrderPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "SkySaki", "SkyBadge", "badge-list-order.txt");
+    public static string BadgeListOrderPath => Path.Combine(LocalRoot, "badge-list-order.txt");
 
-    public static string DisclaimerPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "SkySaki", "SkyBadge", "disclaimer.json");
+    public static string DisclaimerPath => Path.Combine(LocalRoot, "disclaimer.json");
 
     public static event EventHandler? DataDirectoryChanged;
 
@@ -249,7 +227,7 @@ public static class AppPaths
     {
         var dir = Path.GetDirectoryName(SettingsPath);
         if (dir is not null) Directory.CreateDirectory(dir);
-        File.WriteAllText(SettingsPath,
+        StoreFile.Write(SettingsPath,
             JsonSerializer.Serialize(new AppSettings(_customDataDir),
                 new JsonSerializerOptions { WriteIndented = true }));
     }

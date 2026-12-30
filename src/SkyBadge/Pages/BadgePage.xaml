@@ -16,7 +16,10 @@
         <StackPanel x:Name="ContentStack" Margin="32,24,32,32" HorizontalAlignment="Stretch">
             <TextBlock Text="徽章管理" Style="{StaticResource PageTitle}" />
 
-            <ui:Card Padding="20" Margin="0,0,0,16">
+            <TextBlock Text="{Binding LoadError}" TextWrapping="Wrap" Margin="0,0,0,12"
+                       Visibility="{Binding HasLoadError, Converter={StaticResource BoolToVisibility}}"
+                       Foreground="{DynamicResource SystemFillColorCriticalBrush}" />
+            <ui:Card IsEnabled="{Binding DataReady}" Padding="20" Margin="0,0,0,16">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
@@ -44,7 +47,7 @@
                 </Grid>
             </ui:Card>
 
-            <ui:Card Padding="20" Margin="0,0,0,16">
+            <ui:Card IsEnabled="{Binding DataReady}" Padding="20" Margin="0,0,0,16">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />

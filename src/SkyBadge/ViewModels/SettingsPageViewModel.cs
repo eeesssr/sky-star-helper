@@ -35,7 +35,9 @@ public sealed class SettingsPageViewModel : ObservableObject
         ChangeDataDirCommand = new RelayCommand(ChangeDataDir);
         ResetDataDirCommand = new RelayCommand(ResetDataDir);
         OpenDataDirCommand = new RelayCommand(() => OpenPath("data"));
-        ToggleDebugCommand = new RelayCommand(ToggleDebug);
+        ToggleDebugCommand = new RelayCommand(ToggleDebug, () => !AppServices.Coordinator.IsBusy);
+        AppServices.Coordinator.BusyChanged += (_, _) =>
+            (ToggleDebugCommand as RelayCommand)?.RaiseCanExecuteChanged();
         WheelStore.EnsureLoaded();
         WheelStore.Changed += () => Application.Current?.Dispatcher.BeginInvoke(() =>
             OnPropertyChanged(nameof(WheelHotkeyText)));
@@ -159,7 +161,7 @@ public sealed class SettingsPageViewModel : ObservableObject
     {
         AppServices.Debug.SetEnabled(true);
         RaiseDebug();
-        _logger.Log("调试模式已开启，本次运行内不检查游戏和注入", LogKind.Warning);
+        _logger.Log("已开启本地预览，徽章操作不会发送给游戏", LogKind.Warning);
     }
 
     private void RaiseDebug()

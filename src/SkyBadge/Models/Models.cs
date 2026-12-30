@@ -233,7 +233,7 @@ public sealed class BadgeEntry : ObservableObject
     public string UseButtonText => IsCooling ? "冷却中" : "使用";
 
     private int _usePulse;
-    private bool _cyclePending;
+    private long _celebrationEnds;
     public int UsePulse => _usePulse;
 
     public bool Celebrating { get; private set; }
@@ -251,21 +251,9 @@ public sealed class BadgeEntry : ObservableObject
         OnPropertyChanged(nameof(PaintSecondary));
     }
 
-    public void EndCelebrate()
+    private void EndCelebrate()
     {
-        if (!Celebrating) return;
         Celebrating = false;
-        if (_cyclePending)
-        {
-            _cyclePending = false;
-            var now = DateTime.Now;
-            _cooldownUntil = _cooldownSeconds is int cooldown && cooldown > 0 ? now.AddSeconds(cooldown) : null;
-            if (_firstCooldownUntil is not DateTime firstCooldown || firstCooldown <= now)
-                _firstCooldownUntil = _cooldownUntil;
-            _durationUntil = _durationSeconds is int duration && duration > 0 ? now.AddSeconds(duration) : null;
-            if (_firstDurationUntil is not DateTime firstDuration || firstDuration <= now)
-                _firstDurationUntil = _durationUntil;
-        }
         OnPropertyChanged(nameof(Celebrating));
         OnPropertyChanged(nameof(ShowCoolingChrome));
         OnPropertyChanged(nameof(UseButtonText));
@@ -410,8 +398,16 @@ public sealed class BadgeEntry : ObservableObject
 
     public void StopAuto()
     {
-        if (!_autoRunning) return;
         AutoRunning = false;
+        _autoPausedRemain = null;
+        _autoArmed = _autoGap = _autoRetreat = false;
+        SetAutoRatio(0);
+    }
+
+    public void FinishPausedRequest()
+    {
+        _autoArmed = false;
+        if (_autoPausedRemain is not null) _autoPausedRemain = AutoSpan();
     }
 
     public void ToggleAuto()
@@ -544,7 +540,13 @@ public sealed class BadgeEntry : ObservableObject
     public void StartCycle()
     {
         if (Celebrating) return;
-        _cyclePending = true;
+        // 时间属于徽章本身。快捷键或轮盘触发时，列表按钮可能尚未创建。
+        var now = DateTime.Now;
+        _cooldownUntil = _cooldownSeconds is int cd && cd > 0 ? now.AddSeconds(cd) : null;
+        _durationUntil = _durationSeconds is int duration && duration > 0 ? now.AddSeconds(duration) : null;
+        if (_firstCooldownUntil is not DateTime firstCd || firstCd <= now) _firstCooldownUntil = _cooldownUntil;
+        if (_firstDurationUntil is not DateTime firstDuration || firstDuration <= now) _firstDurationUntil = _durationUntil;
+        _celebrationEnds = Environment.TickCount64 + (_cooldownUntil.HasValue ? 980 : 700);
         _usePulse++;
         Celebrating = true;
         OnPropertyChanged(nameof(UsePulse));
@@ -556,6 +558,7 @@ public sealed class BadgeEntry : ObservableObject
     public bool Tick()
     {
         var now = DateTime.Now;
+        if (Celebrating && Environment.TickCount64 >= _celebrationEnds) EndCelebrate();
         var hadCooldown = _cooldownUntil.HasValue;
         var hadFirst = _firstCooldownUntil.HasValue;
         var hadDuration = _durationUntil.HasValue;
@@ -569,7 +572,7 @@ public sealed class BadgeEntry : ObservableObject
             || _firstDurationUntil is DateTime stillDuration && stillDuration > now;
         if (hadCooldown && !IsCooling) CoolingEnded = true;
         if (hadCooldown || hadFirst || hadDuration || hadFirstDuration || alive) RaiseLive();
-        return alive;
+        return alive || Celebrating;
     }
 
     public bool CoolingEnded { get; private set; }

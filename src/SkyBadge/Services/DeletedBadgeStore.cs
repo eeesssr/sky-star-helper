@@ -1,5 +1,4 @@
 using System.IO;
-using System.Text.Json;
 
 namespace SkyBadge.Services;
 
@@ -25,72 +24,35 @@ public sealed class DeletedBadge
 /// </summary>
 public sealed class DeletedBadgeStore
 {
-    private readonly object _lock = new();
-    private readonly List<DeletedBadge> _items = new();
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static string Path => System.IO.Path.Combine(AppPaths.UserDataDir, "recent-deleted.json");
 
-    public DeletedBadgeStore() => Reload();
+    public IReadOnlyList<DeletedBadge> Snapshot() => Read();
 
-    public IReadOnlyList<DeletedBadge> Snapshot()
+    private static List<DeletedBadge> Read()
     {
-        lock (_lock) return _items.ToList();
+        var items = StoreFile.ReadProtected<List<DeletedBadge>>(Path);
+        foreach (var item in items)
+        {
+            if (item is null || !Guid.TryParse(item.Id, out var id) || string.IsNullOrWhiteSpace(item.Url))
+                throw new InvalidDataException("最近删除记录损坏，已取消写入。");
+            item.Id = id.ToString("D");
+        }
+        return items;
     }
 
     public void Add(DeletedBadge item)
     {
-        lock (_lock)
-        {
-            _items.Insert(0, item);
-            Save();
-        }
+        var items = Read();
+        items.RemoveAll(existing => existing.Id == item.Id);
+        items.Insert(0, item);
+        StoreFile.WriteProtected(Path, items);
     }
 
     public void Remove(DeletedBadge item)
     {
-        lock (_lock)
-        {
-            if (!_items.Remove(item)) return;
-            Save();
-        }
+        var items = Read();
+        if (items.RemoveAll(existing => existing.Id == item.Id && existing.DeletedAt == item.DeletedAt) == 0)
+            throw new IOException("最近删除记录已变更，请重新载入。");
+        StoreFile.WriteProtected(Path, items);
     }
-
-    public void Reload()
-    {
-        lock (_lock)
-        {
-            _items.Clear();
-            try
-            {
-                if (!File.Exists(Path)) return;
-                var raw = File.ReadAllText(Path);
-                var loaded = JsonSerializer.Deserialize<List<DeletedBadge>>(BadgeCipher.Open(raw), JsonOptions);
-                if (loaded is null) return;
-                foreach (var item in loaded)
-                {
-                    if (string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.Url)) continue;
-                    if (!Guid.TryParse(item.Id, out var parsed)) continue;
-                    item.Id = parsed.ToString("D");
-                    _items.Add(item);
-                }
-                if (!BadgeCipher.IsProtected(raw)) Save();
-            }
-            catch (Exception)
-            {
-            }
-        }
-    }
-
-    private void Save()
-    {
-        try
-        {
-            Directory.CreateDirectory(AppPaths.UserDataDir);
-            File.WriteAllText(Path, BadgeCipher.Protect(JsonSerializer.Serialize(_items, JsonOptions)));
-        }
-        catch (Exception)
-        {
-        }
-    }
-
-    private static string Path => System.IO.Path.Combine(AppPaths.UserDataDir, "recent-deleted.json");
 }

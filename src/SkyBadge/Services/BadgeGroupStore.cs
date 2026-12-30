@@ -12,33 +12,34 @@ public sealed class BadgeGroup
 
 public sealed class BadgeGroupStore
 {
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
     private static string Path => System.IO.Path.Combine(AppPaths.UserDataDir, "groups.json");
+
+    private string? _loadedPath;
+    private string? _snapshot;
 
     public List<BadgeGroup> Load()
     {
-        try
-        {
-            if (!File.Exists(Path)) return [];
-            var loaded = JsonSerializer.Deserialize<List<BadgeGroup>>(BadgeCipher.Open(File.ReadAllText(Path)), JsonOptions);
-            return loaded?.Where(group => !string.IsNullOrWhiteSpace(group.Id) && !string.IsNullOrWhiteSpace(group.Name)).ToList()
-                   ?? [];
-        }
-        catch (Exception)
-        {
-            return [];
-        }
+        var path = Path;
+        var raw = StoreFile.Read(path);
+        var groups = StoreFile.ParseProtected<List<BadgeGroup>>(raw, path);
+        if (groups.Any(group => group is null || string.IsNullOrWhiteSpace(group.Id)
+            || string.IsNullOrWhiteSpace(group.Name) || group.BadgeIds is null)
+            || groups.Select(group => group.Id).Distinct().Count() != groups.Count)
+            throw new InvalidDataException("分组数据不完整，请检查 groups.json。");
+        _loadedPath = path;
+        _snapshot = raw;
+        return groups;
     }
 
     public void Save(IEnumerable<BadgeGroup> groups)
     {
-        try
+        var path = Path;
+        var content = BadgeCipher.Protect(JsonSerializer.Serialize(groups));
+        StoreFile.Write(path, content, () =>
         {
-            Directory.CreateDirectory(AppPaths.UserDataDir);
-            File.WriteAllText(Path, BadgeCipher.Protect(JsonSerializer.Serialize(groups, JsonOptions)));
-        }
-        catch (Exception)
-        {
-        }
+            if (path != _loadedPath || StoreFile.Read(path) != _snapshot)
+                throw new IOException("分组文件已变更，已取消覆盖。");
+        });
+        _snapshot = content;
     }
 }

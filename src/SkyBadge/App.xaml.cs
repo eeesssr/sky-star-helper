@@ -24,12 +24,22 @@ public partial class App : Application
         EventManager.RegisterClassHandler(typeof(FrameworkElement), FrameworkElement.LoadedEvent,
             new RoutedEventHandler(ClearTabFocusVisual));
         DispatcherUnhandledException += OnUnhandledException;
-        AppServices.Initialize();
-
         if (e.Args.Contains("--selftest", StringComparer.OrdinalIgnoreCase))
         {
-            var code = RunSelfTest();
-            Shutdown(code);
+            var root = Directory.CreateTempSubdirectory("SkyBadge-SelfTest-").FullName;
+            try
+            {
+                AppContext.SetData("SkyBadge.LocalRoot", root);
+                Environment.SetEnvironmentVariable("SKY_BADGE_SETTINGS", Path.Combine(root, "settings.json"));
+                Environment.SetEnvironmentVariable("SKY_BADGE_DIR", Path.Combine(root, "runtime"));
+                AppServices.Debug.SetEnabled(true);
+                AppServices.Initialize();
+                Shutdown(RunSelfTest());
+            }
+            finally
+            {
+                try { Directory.Delete(root, recursive: true); } catch (IOException) { }
+            }
             return;
         }
 
@@ -38,7 +48,7 @@ public partial class App : Application
             Shutdown();
             return;
         }
-
+        AppServices.Initialize();
         _singleInstance = guard;
         if (_singleInstance is not null)
             _singleInstance.Activated += () => Dispatcher.BeginInvoke(ActivateExistingWindow);
@@ -99,20 +109,24 @@ public partial class App : Application
                 "绊爱\nhttps://sky.thatg.co/?s=def&c=2b&u=1122\n");
             lines.Add("parse_count=" + parsed.Count);
 
-            var roundtripPath = Path.Combine(Path.GetTempPath(), "skybadge_selftest.txt");
-            AppServices.Links.Save(
-                [new BadgeEntry("测试", "https://sky.thatg.co/?s=roundtrip&u=abcd")],
-                roundtripPath);
-            var (roundtrip, _) = AppServices.Links.Load(roundtripPath);
-            lines.Add("roundtrip=" + (roundtrip.Count == 1));
-            File.Delete(roundtripPath);
-
-            var explorerPid = AppServices.Injector.FindPidByName("explorer.exe");
-            lines.Add("process_find=" + (explorerPid > 0));
+            if (parsed.Count != 2) throw new InvalidDataException("徽章解析自检失败。");
+            var roundtripPath = Path.Combine(Path.GetTempPath(), $"skybadge-{Guid.NewGuid():N}.txt");
+            try
+            {
+                var expected = new BadgeEntry("《测试》", "https://sky.thatg.co/?s=roundtrip&u=abcd");
+                AppServices.Links.Save([expected], roundtripPath);
+                var (roundtrip, _) = AppServices.Links.Load(roundtripPath);
+                var actual = roundtrip.Entries.Single();
+                if (actual.Name != expected.Name || actual.Id != expected.Id || actual.Url != expected.Url)
+                    throw new InvalidDataException("徽章读写自检失败。");
+                lines.Add("roundtrip=True");
+            }
+            finally { File.Delete(roundtripPath); }
 
             var pageTypes = new[]
             {
-                typeof(BadgePage), typeof(StatusPage), typeof(LogPage), typeof(SettingsPage),
+                typeof(BadgePage), typeof(BadgeListPage), typeof(QuickUsePage),
+                typeof(StatusPage), typeof(LogPage), typeof(SettingsPage),
             };
             started = DateTime.UtcNow;
             foreach (var type in pageTypes)

@@ -133,8 +133,7 @@ public partial class AutoUseBox : UserControl
         if (minutes < 0) minutes = 0;
         if (seconds < 0) seconds = 0;
         if (seconds > 59) seconds = 59;
-        var total = minutes * 60 + seconds;
-        if (total < 1) total = 1;
+        var total = (int)Math.Clamp((long)minutes * 60 + seconds, 1, 86400);
         _entry.AutoEverySeconds = total;
         if (!Minutes.IsKeyboardFocused)
             Minutes.Text = (total / 60).ToString();

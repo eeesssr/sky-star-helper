@@ -32,8 +32,6 @@ public static class AppServices
             Config.Invalidate();
             Usage.Reload();
             IconChoices.Reload();
-            Deleted.Reload();
-            History.Reload();
         };
     }
 }

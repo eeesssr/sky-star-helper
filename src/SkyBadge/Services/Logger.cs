@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using SkyBadge.Models;
 
 namespace SkyBadge.Services;
@@ -9,8 +10,14 @@ public sealed class Logger
 
     public event EventHandler<LogEntry>? EntryAdded;
 
+    private static readonly Regex Url = new(@"(?:https?://|sky\.thatg\.co/)\S+",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    public static string Redact(string text) => Url.Replace(text, "[链接已隐藏]");
+
     public void Log(string text, LogKind? kind = null)
     {
+        text = Redact(text);
         var entry = new LogEntry(DateTime.Now.ToString("HH:mm:ss"), text,
             kind ?? Classify(text));
         lock (_lock)

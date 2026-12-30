@@ -53,7 +53,7 @@ public sealed class LogPageViewModel : ObservableObject
     {
         if (Entries.Count == 0) return;
         Clipboard.SetText(string.Join(Environment.NewLine,
-            Entries.Select(e => $"[{e.TimeText}] {e.Text}")));
+            Entries.Select(e => $"[{e.TimeText}] {Logger.Redact(e.Text)}")));
         _logger.Log("日志已复制到剪贴板", LogKind.Dim);
     }
 
